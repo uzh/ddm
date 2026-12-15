@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.sessions.middleware import SessionMiddleware
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import Client, TestCase, override_settings, RequestFactory
 from django.urls import reverse
 from django.utils import timezone
@@ -254,6 +255,80 @@ class TestDonationView(ParticipationFlowBaseTestCase):
         response = self.client.post(self.dd_url)
         self.assertEqual(response.status_code, 302)
         self.assertRedirects(response, self.quest_url)
+
+    def post_donation(self, manifest, data_files):
+        zip_file = self.get_zip_file_with_data_files(manifest, data_files)
+        upload = SimpleUploadedFile('data.zip', zip_file.read(), 'application/zip')
+        return self.client.post(self.dd_url, {'post_data': upload})
+
+    def get_two_blueprint_submission(self):
+        blueprint_2 = DonationBlueprint.objects.create(
+            project=self.project_base,
+            name='second blueprint',
+            expected_fields='"a", "b"',
+            file_uploader=self.blueprint.file_uploader
+        )
+        manifest = {
+            f'{self.blueprint.pk}': {'consent': True, 'status': 'success'},
+            f'{blueprint_2.pk}': {'consent': True, 'status': 'success'},
+        }
+        data_files = {
+            f'blueprint_{self.blueprint.pk}.json': b'[{"a": 1, "b": 2}]',
+            f'blueprint_{blueprint_2.pk}.json': b'[{"a": 3, "b": 4}]',
+        }
+        return manifest, data_files
+
+    def test_data_donation_POST_stores_donation_and_advances_step(self):
+        manifest, data_files = self.get_two_blueprint_submission()
+        donation_count_before = DataDonation.objects.count()
+
+        response = self.post_donation(manifest, data_files)
+
+        self.assertRedirects(response, self.quest_url, fetch_redirect_response=False)
+        self.assertEqual(DataDonation.objects.count(), donation_count_before + 2)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 2)
+
+    def test_data_donation_POST_interrupted_processing_saves_nothing(self):
+        # Simulates a failure while the second of two blueprints is processed,
+        # after the donation of the first blueprint has already been stored.
+        manifest, data_files = self.get_two_blueprint_submission()
+        donation_count_before = DataDonation.objects.count()
+        original = DataDonationView.encrypt_extracted_data
+        calls = []
+
+        def fail_on_second_call(view, unzipped_file, blueprint):
+            calls.append(blueprint)
+            if len(calls) == 2:
+                raise MemoryError()
+            return original(view, unzipped_file, blueprint)
+
+        with patch.object(DataDonationView, 'encrypt_extracted_data',
+                          autospec=True, side_effect=fail_on_second_call):
+            with self.assertRaises(MemoryError):
+                self.post_donation(manifest, data_files)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(DataDonation.objects.count(), donation_count_before)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 1)
+
+        # The participant can submit the donation again.
+        response = self.post_donation(manifest, data_files)
+        self.assertRedirects(response, self.quest_url, fetch_redirect_response=False)
+        self.assertEqual(DataDonation.objects.count(), donation_count_before + 2)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 2)
+
+    def test_data_donation_POST_after_step_completed_is_not_processed(self):
+        participant = self.get_participant(self.project_base.pk)
+        participant.current_step = 2
+        participant.save()
+        manifest, data_files = self.get_two_blueprint_submission()
+        donation_count_before = DataDonation.objects.count()
+
+        response = self.post_donation(manifest, data_files)
+
+        self.assertRedirects(response, self.quest_url, fetch_redirect_response=False)
+        self.assertEqual(DataDonation.objects.count(), donation_count_before)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 2)
 
     def test_process_uploads_invalid_post_data(self):
         view = self.initialize_view()

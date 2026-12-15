@@ -6,6 +6,8 @@
 
 - **Donations API omits donated data by default (breaking)**: The Donations API (`/api/project/<project URL ID>/donations`) no longer returns the `data` field for each donation unless `include_data=true` is passed as a URL parameter. Without it, only `participant`, `time_submitted`, `status`, and `consent` are returned, and the donated data is neither loaded from the database nor decrypted. This prevents memory spikes when the endpoint is used to check which participants have completed their donation.
 
+- **Participants only advance after their donation is stored**: Previously, a participant was moved on to the questionnaire before the submitted data donation was processed. If processing did not complete (e.g., because the server ran out of memory or the request timed out), the participant had skipped the data donation without any donation being stored. Now, the donation and the step advance are saved together, only once processing has completed. If it does not complete, nothing is saved and the participant stays on the data donation page. Submissions received after a participant has advanced are no longer processed again; previously, this stored duplicate donations and sent the participant directly to the debriefing, skipping the questionnaire.
+
 ### Improved
 
 - **Donations API performance**: Participants are now fetched together with the donations, avoiding one additional database query per donation.

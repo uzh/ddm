@@ -3,6 +3,7 @@ import zipfile
 from json import JSONDecodeError
 
 from django.conf import settings
+from django.db import transaction
 from django.http import HttpResponseRedirect
 from django.shortcuts import redirect, reverse
 from django.utils import timezone
@@ -253,8 +254,26 @@ class DataDonationView(ParticipationFlowBaseView):
         return json.dumps(uploader_configs)
 
     def post(self, request, *args, **kwargs):
-        super().post(request, **kwargs)  # TODO: Check if this is obsolete
-        self.process_uploads(request.FILES)
+        """
+        Stores the submitted data donation and forwards the participant to the
+        next step.
+
+        The participant only advances to the next step once the donation has
+        been processed. If processing does not complete (e.g., because the
+        server process runs out of memory or times out), neither the step nor
+        any part of the donation is saved, so that the participant stays on
+        the data donation page and can submit the donation again.
+
+        Submissions received after the participant has already advanced (e.g.,
+        a resubmission after the response of a processed submission did not
+        reach the browser) are not processed again.
+        """
+        if self.steps[self.current_step] != self.step_name:
+            return redirect(self.steps[self.current_step], slug=self.object.slug)
+
+        with transaction.atomic():
+            self.process_uploads(request.FILES)
+            self.set_step_completed()
         redirect_url = reverse(self.steps[self.current_step + 1], kwargs={'slug': self.object.slug})
         return HttpResponseRedirect(redirect_url)
 

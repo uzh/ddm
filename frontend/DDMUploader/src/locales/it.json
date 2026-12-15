@@ -61,7 +61,8 @@
     "page": "Pagina"
   },
   "uploader-app": {
-    "next-btn": "Avanti"
+    "next-btn": "Avanti",
+    "submission-failed": "Non è stato possibile trasmettere la sua donazione di dati. La preghiamo di riprovare cliccando su «Avanti». Se il problema persiste, contatti il team dello studio."
   },
   "issue-modal": {
     "title": "Donazione dei dati non completata",

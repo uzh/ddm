@@ -61,7 +61,8 @@
     "page": "Page"
   },
   "uploader-app": {
-    "next-btn": "Next"
+    "next-btn": "Next",
+    "submission-failed": "Your data donation could not be transmitted. Please try again by clicking \"Next\". If the problem persists, please contact the study team."
   },
   "issue-modal": {
     "title": "Data donation not complete",

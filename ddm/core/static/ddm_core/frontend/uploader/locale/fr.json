@@ -61,7 +61,8 @@
     "page": "Page"
   },
   "uploader-app": {
-    "next-btn": "Suivant"
+    "next-btn": "Suivant",
+    "submission-failed": "Votre don de données n’a pas pu être transmis. Veuillez réessayer en cliquant sur « Suivant ». Si le problème persiste, veuillez contacter l’équipe de l’étude."
   },
   "issue-modal": {
     "title": "Le don de données n’a pas été finalisé",

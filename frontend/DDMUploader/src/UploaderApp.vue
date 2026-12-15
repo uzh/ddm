@@ -11,6 +11,7 @@
  *   In case a. the user can choose to submit (i.e., skip) the donation anyway (there is a continue button on the modal).
  *   In case b. the user cannot continue until they have explicitly answered all consent questions (the continue button is hidden).
  * - Submits extracted data via a centralized data submission composable.
+ * - Shows an error message if the submission failed, so that the user can submit again.
  *
  * Props:
  * - uploaderConfigs: Array of uploader configurations (name, blueprints, etc.)
@@ -55,7 +56,8 @@ const {
 
 const {
   submitting,
-  submitDonation } = useDataSubmitter(uploaderOutcomes, props.actionUrl);
+  submissionFailed,
+  submitDonation } = useDataSubmitter(uploaderOutcomes, props.actionUrl, props.exceptionUrl);
 
 /**
  * Updates the outcome state of a specific uploader based on user interactions and extraction results.
@@ -169,6 +171,10 @@ function initializeUploaderOutcomes(): Record<number, UploaderOutcome> {
   />
 
   <SubmittingOverlay v-if="submitting" />
+
+  <div v-if="submissionFailed" class="alert alert-danger" role="alert">
+    {{ t('uploader-app.submission-failed') }}
+  </div>
 
   <div class="row">
     <div class="col">

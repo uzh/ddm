@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { ref } from 'vue';
+import { nextTick, ref } from 'vue';
 import JSZip from 'jszip';
 import {
   createDonationZip,
@@ -209,6 +209,40 @@ describe('useDataSubmitter', () => {
     // No further attempts once the report was accepted.
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(postedLogs.length).toBe(3);
+  });
+
+  it('only prepares the donation once the overlay could be rendered', async () => {
+    const renderCallbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
+      renderCallbacks.push(callback);
+      return renderCallbacks.length;
+    });
+    const serialize = vi.fn(() => ({ name: 'Alice' }));
+    const uploaderOutcomes = getUploaderOutcomes();
+    uploaderOutcomes.value[10].extractionOutcome[1].extractedData = [{ toJSON: serialize }];
+    const { submitDonation, submitting } = useDataSubmitter(uploaderOutcomes, SUBMIT_URL);
+
+    const submission = submitDonation();
+    await nextTick();
+    await Promise.resolve();
+
+    expect(submitting.value).toBe(true);
+    expect(renderCallbacks.length).toBe(1);
+    expect(serialize).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+
+    renderCallbacks.forEach(callback => callback(0));
+    expect(await submission).toBe(true);
+    expect(serialize).toHaveBeenCalled();
+    expect(await readZip(postedBlob)).toHaveProperty(getBlueprintDataFilename(1), [{ name: 'Alice' }]);
+  });
+
+  it('submits the donation even if the page is not rendered (e.g., hidden tab)', async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 0);
+    const { submitDonation } = useDataSubmitter(getUploaderOutcomes(), SUBMIT_URL);
+
+    expect(await submitDonation()).toBe(true);
+    expect(postedBlob).not.toBeNull();
   });
 
   it('resets the failure state when the donation is submitted again', async () => {

@@ -12,6 +12,8 @@
 
 - **Silent upload failures**: If the data donation cannot be submitted (the server does not forward the participant to the next step, or the request does not reach the server), the uploader now shows an error message asking the participant to try again, instead of silently returning to the upload page. The failure is reported to the Project Log as a client exception of type `SUBMISSION_FAILED`, linked to the participant and including the size of the submitted file. As the server may be restarting after a crash, the report is attempted up to three times (immediately, after 5 seconds and after a further 30 seconds).
 
+- **Delayed submission overlay**: After clicking "Next" on the data donation page, the "Processing your data donation..." overlay only appeared once the extracted data had been prepared for submission, which blocks the page. For large donations, the page appeared frozen for several seconds (measured: about 9 seconds for 2.5 million extracted rows). The overlay is now shown before the data is prepared.
+
 ### Improved
 
 - **Donations API performance**: Participants are now fetched together with the donations, avoiding one additional database query per donation.

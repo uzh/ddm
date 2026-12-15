@@ -1,5 +1,5 @@
 import JSZip from "jszip";
-import {ref, Ref} from "vue";
+import {nextTick, ref, Ref} from "vue";
 import {UploaderOutcome} from "@uploader/types/UploaderOutcome";
 import {DonationManifest, PostData} from "@uploader/types/PostData";
 
@@ -73,6 +73,33 @@ export const DEFAULT_LOG_RETRY_DELAYS_MS = [0, 5000, 30000];
 
 function sleep(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+/**
+ * Maximum time (in ms) to wait for the browser to render the page before the
+ * donation is prepared anyway. Browsers do not render hidden tabs, so without
+ * this limit the submission would stall while the tab is in the background.
+ */
+export const MAX_RENDER_WAIT_MS = 100;
+
+/**
+ * Resolves once the browser has rendered the current state of the page.
+ *
+ * Preparing the donation (serializing, encoding and compressing the extracted
+ * data) blocks the page, for several seconds with large donations. Waiting for
+ * the page to be rendered first makes sure that the submission overlay is
+ * visible during this time instead of the page appearing to be frozen.
+ */
+export async function waitForRender(): Promise<void> {
+  await nextTick();  // Let Vue apply the pending changes to the DOM.
+  await new Promise<void>(resolve => {
+    setTimeout(resolve, MAX_RENDER_WAIT_MS);
+    if (typeof requestAnimationFrame === "function") {
+      // The callback runs right before the next rendering; the timeout set in
+      // it fires once the rendering is completed.
+      requestAnimationFrame(() => setTimeout(resolve, 0));
+    }
+  });
 }
 
 /**
@@ -188,7 +215,7 @@ export function useDataSubmitter(
    * Submits the gathered data to the server.
    *
    * This function:
-   * 1. Sets the submitting state to true
+   * 1. Sets the submitting state to true and waits until the overlay is shown
    * 2. Gathers and formats the data from uploader outcomes
    * 3. Compresses the data into a ZIP file
    * 4. Appends the data to a form
@@ -202,6 +229,7 @@ export function useDataSubmitter(
     // Show submission overlay.
     submitting.value = true;
     submissionFailed.value = false;
+    await waitForRender();
 
     // Get data.
     const postData: PostData = gatherPostData();

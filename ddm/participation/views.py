@@ -4,7 +4,7 @@ from json import JSONDecodeError
 
 from django.conf import settings
 from django.db import transaction
-from django.http import HttpResponseRedirect
+from django.http import HttpResponseBadRequest, HttpResponseRedirect
 from django.shortcuts import redirect, reverse
 from django.utils import timezone
 from django.utils.datastructures import MultiValueDictKeyError
@@ -236,6 +236,14 @@ class BriefingView(ParticipationFlowBaseView):
         return
 
 
+class InvalidDonationError(Exception):
+    """
+    Raised if a submitted data donation does not have the layout expected from
+    the uploader application. The message describes the problem for the
+    project's exception log.
+    """
+
+
 @method_decorator(cache_page(0), name='dispatch')
 class DataDonationView(ParticipationFlowBaseView):
     template_name = 'ddm_participation/data_donation.html'
@@ -264,6 +272,12 @@ class DataDonationView(ParticipationFlowBaseView):
         any part of the donation is saved, so that the participant stays on
         the data donation page and can submit the donation again.
 
+        The same applies if the submission is invalid (e.g., it is not a zip
+        file or the data of a blueprint is missing): Nothing is saved, the
+        reason is logged in the project's exception log and the server answers
+        with status 400. In both cases, the uploader application does not
+        receive a redirect and shows an error message to the participant.
+
         Submissions received after the participant has already advanced (e.g.,
         a resubmission after the response of a processed submission did not
         reach the browser) are not processed again.
@@ -271,9 +285,14 @@ class DataDonationView(ParticipationFlowBaseView):
         if self.steps[self.current_step] != self.step_name:
             return redirect(self.steps[self.current_step], slug=self.object.slug)
 
-        with transaction.atomic():
-            self.process_uploads(request.FILES)
-            self.set_step_completed()
+        try:
+            with transaction.atomic():
+                self.process_uploads(request.FILES)
+                self.set_step_completed()
+        except InvalidDonationError as e:
+            # Logged after the rollback, as the entry would be rolled back too.
+            log_server_exception(self.object, f'Data Donation Processing Exception: {e}')
+            return HttpResponseBadRequest('The data donation could not be processed.')
         redirect_url = reverse(self.steps[self.current_step + 1], kwargs={'slug': self.object.slug})
         return HttpResponseRedirect(redirect_url)
 
@@ -290,27 +309,24 @@ class DataDonationView(ParticipationFlowBaseView):
         For compatibility with previous versions of the uploader application,
         entries that directly hold the extracted data under the key
         'extractedData' are still accepted.
+
+        Raises InvalidDonationError, if the submission does not have this
+        layout. All entries of 'data_donation.json' are validated before any
+        data is encrypted, so that an invalid submission is rejected early.
         """
         try:
             file = files['post_data']
         except (MultiValueDictKeyError, KeyError) as e:
-            msg = ('Data Donation Processing Exception: Did not receive '
-                   f'expected data file from client. {e}')
-            log_server_exception(self.object, msg)
-            return
+            raise InvalidDonationError(
+                f'Did not receive expected data file from client. {e}')
 
         if not zipfile.is_zipfile(file):
-            msg = ('Data Donation Processing Exception: Data file received '
-                   'from client is not a zip file.')
-            log_server_exception(self.object, msg)
-            return
+            raise InvalidDonationError('Data file received from client is not a zip file.')
 
         # Check if zip file contains expected file.
         unzipped_file = zipfile.ZipFile(file, 'r')
         if 'data_donation.json' not in unzipped_file.namelist():
-            msg = 'Data Donation Processing Exception: "data_donation.json" is not in namelist.'
-            log_server_exception(self.object, msg)
-            return
+            raise InvalidDonationError('"data_donation.json" is not in namelist.')
 
         # Process donation data.
         try:
@@ -320,35 +336,60 @@ class DataDonationView(ParticipationFlowBaseView):
                 file_data = json.loads(self.decode_invalid_utf8(
                     unzipped_file.read('data_donation.json')))
             except ValueError:
-                msg = 'Donated data could not be decoded - tried both utf-8 and latin-1 decoding.'
-                log_server_exception(self.object, msg)
-                return
+                raise InvalidDonationError(
+                    'Donated data could not be decoded - tried both utf-8 and latin-1 decoding.')
         except JSONDecodeError:
-            msg = 'JSON decode error in donated data.'
-            log_server_exception(self.object, msg)
-            return
+            raise InvalidDonationError('JSON decode error in donated data.')
 
-        for upload in file_data.keys():
-            blueprint_id = upload
-            blueprint_data = file_data[upload]
-            try:
-                blueprint = DonationBlueprint.objects.get(pk=blueprint_id,
-                                                          project=self.object)
-            except DonationBlueprint.DoesNotExist:
-                msg = ('Data Donation Processing Exception: Referenced '
-                       f'blueprint with id={blueprint_id} does not exist for '
-                       'this project.')
-                log_server_exception(self.object, msg)
-                return
+        if not isinstance(file_data, dict):
+            raise InvalidDonationError(
+                '"data_donation.json" does not hold one entry per blueprint.')
 
-            if isinstance(blueprint_data, dict) and 'extractedData' not in blueprint_data:
+        uploads = [self.get_valid_upload(blueprint_id, blueprint_data, unzipped_file)
+                   for blueprint_id, blueprint_data in file_data.items()]
+
+        for blueprint, blueprint_data in uploads:
+            if 'extractedData' in blueprint_data:
+                blueprint.process_donation(blueprint_data, self.participant)
+            else:
                 encrypted_data = self.encrypt_extracted_data(unzipped_file, blueprint)
-                if encrypted_data is None:
-                    continue
                 blueprint.process_donation(
                     blueprint_data, self.participant, encrypted_data=encrypted_data)
-            else:
-                blueprint.process_donation(blueprint_data, self.participant)
+
+    def get_valid_upload(self, blueprint_id, blueprint_data, unzipped_file):
+        """
+        Validates the entry of 'data_donation.json' for one blueprint without
+        reading the extracted data.
+
+        Returns a tuple of the blueprint and the entry. Raises
+        InvalidDonationError, if the blueprint does not belong to this project,
+        if the entry lacks a key or if the file holding the extracted data is
+        missing.
+        """
+        try:
+            blueprint = DonationBlueprint.objects.get(pk=blueprint_id, project=self.object)
+        except (DonationBlueprint.DoesNotExist, ValueError):
+            raise InvalidDonationError(
+                f'Referenced blueprint with id={blueprint_id} does not exist '
+                'for this project.')
+
+        if not isinstance(blueprint_data, dict):
+            raise InvalidDonationError(
+                f'Donation data for blueprint {blueprint.pk} is not an object.')
+
+        expected_fields = ['consent', 'status']
+        if 'extractedData' not in blueprint_data:
+            file_name = f'blueprint_{blueprint.pk}.json'
+            if file_name not in unzipped_file.namelist():
+                raise InvalidDonationError(
+                    f'Expected file "{file_name}" is not in namelist.')
+        missing_fields = [f for f in expected_fields if f not in blueprint_data]
+        if missing_fields:
+            raise InvalidDonationError(
+                f'Donation validation failed for blueprint {blueprint.pk}: '
+                f'Donation data does not contain the expected information. '
+                f'Missing fields: {missing_fields}.')
+        return blueprint, blueprint_data
 
     @staticmethod
     def decode_invalid_utf8(data):
@@ -373,16 +414,10 @@ class DataDonationView(ParticipationFlowBaseView):
         Data that is not valid UTF-8 is repaired and stored nonetheless (see
         read_json_array_chunks()).
 
-        Returns the encrypted data or None, if the data is missing or is not
-        enclosed in square brackets.
+        Returns the encrypted data. Raises InvalidDonationError, if the data
+        cannot be read or is not enclosed in square brackets.
         """
         file_name = f'blueprint_{blueprint.pk}.json'
-        if file_name not in unzipped_file.namelist():
-            msg = ('Data Donation Processing Exception: Expected file '
-                   f'"{file_name}" is not in namelist.')
-            log_server_exception(self.object, msg)
-            return None
-
         encryptor = Encryption(
             self.object.secret_key, self.object.get_salt(), self.object.public_key)
         repairer = Utf8Repairer()
@@ -391,10 +426,8 @@ class DataDonationView(ParticipationFlowBaseView):
                 encrypted_data = encryptor.encrypt_stream(
                     self.read_json_array_chunks(data_file, repairer))
         except (ValueError, zipfile.BadZipFile) as e:
-            msg = ('Data Donation Processing Exception: Donated data in '
-                   f'"{file_name}" could not be read. {e}')
-            log_server_exception(self.object, msg)
-            return None
+            raise InvalidDonationError(
+                f'Donated data in "{file_name}" could not be read. {e}')
 
         if repairer.lossy:
             msg = ('Data Donation Processing Exception: Donated data in '

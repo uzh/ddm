@@ -67,6 +67,30 @@ _Description:_ Contains a summary of which field names in the extracted files wh
 extraction rule field name during the data extraction procedure. +
 
 
+*SUBMISSION_FAILED* +
+_Description:_ Indicates that the data donation could not be submitted to the server, either because the server
+did not accept it (see <<Server Side Logs>>) or because the request did not complete (e.g., the server timed out).
+Includes the size of the submitted file. The participant is shown an error message and stays on the data donation page. +
+
+
 === Questionnaire Logs
 
 NOTE: Currently, not implemented. May be implemented in the future.
+
+== Server Side Logs
+
+Exceptions logged on the server side occurred while a participant's submission was processed.
+
+=== Data Donation Logs
+
+*Data Donation Processing Exception* +
+_Description:_ Indicates that a submitted data donation was rejected because it did not have the expected layout,
+for example because the submitted file was not a ZIP file, a blueprint referenced in the submission does not
+belong to the project, or the extracted data or the consent/status information of a blueprint was missing.
+The message describes the problem. Nothing of the submission is stored and the participant stays on the data
+donation page, where an error message asks them to try again and to contact the study team if the problem
+persists. The participant's browser additionally reports a SUBMISSION_FAILED log. +
+
+*Invalid UTF-8 data* +
+_Description:_ Indicates that the extracted data of a blueprint contained invalid UTF-8 data. The invalid parts
+were replaced with the replacement character (U+FFFD) and the donation was stored nonetheless. +

@@ -15,7 +15,7 @@ from ddm.logging.models import ExceptionLogEntry
 from ddm.participation.models import Participant
 from ddm.participation.views import (
     DataDonationView, ContinuationView, DebriefingView,
-    QuestionnaireView, BriefingView
+    QuestionnaireView, BriefingView, InvalidDonationError
 )
 from ddm.projects.models import DonationProject, ResearchProfile
 from ddm.questionnaire.models import OpenQuestion
@@ -251,10 +251,10 @@ class TestDonationView(ParticipationFlowBaseTestCase):
         response = self.client.get(self.dd_url_invalid, follow=True)
         self.assertEqual(response.status_code, 404)
 
-    def test_data_donation_POST_redirect(self):
+    def test_data_donation_POST_without_data_is_rejected(self):
         response = self.client.post(self.dd_url)
-        self.assertEqual(response.status_code, 302)
-        self.assertRedirects(response, self.quest_url)
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 1)
 
     def post_donation(self, manifest, data_files):
         zip_file = self.get_zip_file_with_data_files(manifest, data_files)
@@ -317,6 +317,54 @@ class TestDonationView(ParticipationFlowBaseTestCase):
         self.assertEqual(DataDonation.objects.count(), donation_count_before + 2)
         self.assertEqual(self.get_participant(self.project_base.pk).current_step, 2)
 
+    def test_data_donation_POST_invalid_submission_saves_nothing(self):
+        # The first blueprint is valid and processed first; the file of the
+        # second blueprint is not a JSON array.
+        manifest, data_files = self.get_two_blueprint_submission()
+        second_file = list(data_files)[1]
+        data_files[second_file] = b'{"a": 3}'
+        donation_count_before = DataDonation.objects.count()
+        exceptions_count_before = ExceptionLogEntry.objects.count()
+
+        response = self.post_donation(manifest, data_files)
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(DataDonation.objects.count(), donation_count_before)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 1)
+        # The reason is logged although everything else is rolled back.
+        self.assertEqual(ExceptionLogEntry.objects.count(), exceptions_count_before + 1)
+        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        self.assertEqual(last_exception.project, self.project_base)
+        self.assertIn(f'"{second_file}" could not be read', last_exception.message)
+
+        # The participant can submit a valid donation afterwards.
+        manifest, data_files = self.get_two_blueprint_submission()
+        response = self.post_donation(manifest, data_files)
+        self.assertRedirects(response, self.quest_url, fetch_redirect_response=False)
+        self.assertEqual(DataDonation.objects.count(), donation_count_before + 2)
+
+    def test_data_donation_POST_invalid_manifest_is_rejected_before_encryption(self):
+        manifest, data_files = self.get_two_blueprint_submission()
+        second_id = list(manifest)[1]
+        del manifest[second_id]['status']
+
+        with patch.object(DataDonationView, 'encrypt_extracted_data') as encrypt:
+            response = self.post_donation(manifest, data_files)
+
+        self.assertEqual(response.status_code, 400)
+        encrypt.assert_not_called()
+        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        self.assertIn(f'Donation validation failed for blueprint {second_id}',
+                      last_exception.message)
+
+    def test_data_donation_POST_non_zip_file_is_rejected(self):
+        upload = SimpleUploadedFile('data.zip', b'not a zip file', 'application/zip')
+        response = self.client.post(self.dd_url, {'post_data': upload})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.get_participant(self.project_base.pk).current_step, 1)
+        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        self.assertIn('not a zip file', last_exception.message)
+
     def test_data_donation_POST_after_step_completed_is_not_processed(self):
         participant = self.get_participant(self.project_base.pk)
         participant.current_step = 2
@@ -333,71 +381,64 @@ class TestDonationView(ParticipationFlowBaseTestCase):
     def test_process_uploads_invalid_post_data(self):
         view = self.initialize_view()
         files = {}
-        exceptions_count_before = ExceptionLogEntry.objects.count()
-        view.process_uploads(files)
-        exceptions_count_after = ExceptionLogEntry.objects.count()
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before, (exceptions_count_after - 1))
-        self.assertIn('not receive expected data file from client',
-                      last_exception.message)
+        donation_count_before = DataDonation.objects.count()
+        with self.assertRaisesMessage(InvalidDonationError, 'not receive expected data file from client'):
+            view.process_uploads(files)
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
 
     def test_process_uploads_non_zip_file(self):
         view = self.initialize_view()
         files = {'post_data': 'This is not a zip file.'}
-        exceptions_count_before = ExceptionLogEntry.objects.count()
-        view.process_uploads(files)
-        exceptions_count_after = ExceptionLogEntry.objects.count()
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before, (exceptions_count_after - 1))
-        self.assertIn('not a zip file', last_exception.message)
+        donation_count_before = DataDonation.objects.count()
+        with self.assertRaisesMessage(InvalidDonationError, 'not a zip file'):
+            view.process_uploads(files)
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
 
     def test_process_uploads_zip_file_with_missing_content(self):
         view = self.initialize_view()
-        zip_buffer = self.get_zip_file('invalid_name.json', '{}')
-        files = {'post_data': zip_buffer}
-        exceptions_count_before = ExceptionLogEntry.objects.count()
-        view.process_uploads(files)
-        exceptions_count_after = ExceptionLogEntry.objects.count()
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before, (exceptions_count_after - 1))
-        self.assertIn('"data_donation.json" is not in namelist',
-                      last_exception.message)
+        files = {'post_data': self.get_zip_file('invalid_name.json', '{}')}
+        donation_count_before = DataDonation.objects.count()
+        with self.assertRaisesMessage(InvalidDonationError, '"data_donation.json" is not in namelist'):
+            view.process_uploads(files)
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
 
     def test_process_uploads_invalid_encoding(self):
         view = self.initialize_view()
         invalid_string = 'Hello, 你好, مرحبا, \ud83d'
-        zip_buffer = self.get_zip_file('data_donation.json', invalid_string)
-        files = {'post_data': zip_buffer}
-        exceptions_count_before = ExceptionLogEntry.objects.count()
-        view.process_uploads(files)
-        exceptions_count_after = ExceptionLogEntry.objects.count()
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before, (exceptions_count_after - 1))
-        self.assertIn('decode error in donated data',
-                      last_exception.message)
+        files = {'post_data': self.get_zip_file('data_donation.json', invalid_string)}
+        donation_count_before = DataDonation.objects.count()
+        with self.assertRaisesMessage(InvalidDonationError, 'decode error in donated data'):
+            view.process_uploads(files)
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
 
     def test_process_uploads_json_error(self):
         view = self.initialize_view()
-        zip_buffer = self.get_zip_file('data_donation.json', '{12: "some data"}')
-        files = {'post_data': zip_buffer}
-        exceptions_count_before = ExceptionLogEntry.objects.count()
-        view.process_uploads(files)
-        exceptions_count_after = ExceptionLogEntry.objects.count()
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before, (exceptions_count_after - 1))
-        self.assertIn('decode error in donated data',
-                      last_exception.message)
+        files = {'post_data': self.get_zip_file('data_donation.json', '{12: "some data"}')}
+        donation_count_before = DataDonation.objects.count()
+        with self.assertRaisesMessage(InvalidDonationError, 'decode error in donated data'):
+            view.process_uploads(files)
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
 
     def test_process_uploads_blueprint_does_not_exist(self):
         view = self.initialize_view()
-        zip_buffer = self.get_zip_file('data_donation.json', '{"12": "some data"}')
-        files = {'post_data': zip_buffer}
-        exceptions_count_before = ExceptionLogEntry.objects.count()
-        view.process_uploads(files)
-        exceptions_count_after = ExceptionLogEntry.objects.count()
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before, (exceptions_count_after - 1))
-        self.assertIn('blueprint with id=', last_exception.message)
+        files = {'post_data': self.get_zip_file('data_donation.json', '{"12": "some data"}')}
+        donation_count_before = DataDonation.objects.count()
+        with self.assertRaisesMessage(InvalidDonationError, 'blueprint with id=12 does not exist'):
+            view.process_uploads(files)
+        self.assertEqual(donation_count_before, DataDonation.objects.count())
+
+    def test_process_uploads_malformed_manifest(self):
+        manifests = {
+            'not an object': '["some data"]',
+            'entry not an object': f'{{"{self.blueprint.pk}": null}}',
+            'blueprint id not a number': '{"abc": {"consent": true, "status": "success"}}',
+        }
+        for case, manifest in manifests.items():
+            with self.subTest(case=case):
+                view = self.initialize_view()
+                files = {'post_data': self.get_zip_file('data_donation.json', manifest)}
+                with self.assertRaises(InvalidDonationError):
+                    view.process_uploads(files)
 
     def test_process_uploads_valid_post_data(self):
         view = self.initialize_view()
@@ -493,15 +534,10 @@ class TestDonationView(ParticipationFlowBaseTestCase):
         view = self.initialize_view()
         manifest = {f'{self.blueprint.pk}': {'consent': True, 'status': 'success'}}
         files = {'post_data': self.get_zip_file_with_data_files(manifest, {})}
-
-        exceptions_count_before = ExceptionLogEntry.objects.count()
         donation_count_before = DataDonation.objects.count()
-        view.process_uploads(files)
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
-        self.assertEqual(exceptions_count_before + 1, ExceptionLogEntry.objects.count())
+        with self.assertRaisesMessage(InvalidDonationError, 'is not in namelist'):
+            view.process_uploads(files)
         self.assertEqual(donation_count_before, DataDonation.objects.count())
-        self.assertIn(f'"blueprint_{self.blueprint.pk}.json" is not in namelist',
-                      last_exception.message)
 
     def test_process_uploads_invalid_data_file(self):
         invalid_contents = {
@@ -516,13 +552,10 @@ class TestDonationView(ParticipationFlowBaseTestCase):
                 data_files = {f'blueprint_{self.blueprint.pk}.json': content}
                 files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
 
-                exceptions_count_before = ExceptionLogEntry.objects.count()
                 donation_count_before = DataDonation.objects.count()
-                view.process_uploads(files)
-                last_exception = ExceptionLogEntry.objects.order_by('date').last()
-                self.assertEqual(exceptions_count_before + 1, ExceptionLogEntry.objects.count())
+                with self.assertRaisesMessage(InvalidDonationError, 'could not be read'):
+                    view.process_uploads(files)
                 self.assertEqual(donation_count_before, DataDonation.objects.count())
-                self.assertIn('could not be read', last_exception.message)
 
     @staticmethod
     def encode_with_separate_surrogates(text):
@@ -614,12 +647,10 @@ class TestDonationView(ParticipationFlowBaseTestCase):
         manifest = {f'{self.blueprint.pk}': {'consent': True}}
         data_files = {f'blueprint_{self.blueprint.pk}.json': b'["some data"]'}
         files = {'post_data': self.get_zip_file_with_data_files(manifest, data_files)}
-
         donation_count_before = DataDonation.objects.count()
-        view.process_uploads(files)
-        last_exception = ExceptionLogEntry.objects.order_by('date').last()
+        with self.assertRaisesMessage(InvalidDonationError, "Missing fields: ['status']"):
+            view.process_uploads(files)
         self.assertEqual(donation_count_before, DataDonation.objects.count())
-        self.assertIn('Donation validation failed', last_exception.message)
 
     def test_project_inactive_redirects_to_info_page(self):
         self.project_base.active = False
